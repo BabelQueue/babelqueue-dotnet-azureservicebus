@@ -9,6 +9,16 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-08
+
+### Fixed
+
+- **A lone UTF-16 surrogate escape anywhere in a body is poison and no longer ends the consume loop (ADR-0045).** A body with an unpaired surrogate escape (`"\ud800"`) in any string or member name, wherever it sits (`data`, `job`, `trace_id`, `meta`, an unknown or forbidden member such as `timestamp`, a `urn` alias next to a `job`, inside a nested array), is poison. Where `EnvelopeCodec.Decode` reads the string it threw an `InvalidOperationException` out of `AsbConsumer.PollAsync` (and `RunAsync`, which catches nothing): the loop died and the message stayed locked and unsettled. Where Decode does not read it (an unknown or forbidden member, a `urn` next to a `job`) the body was handed to the handler. The consumer now also asks the core `BodyVerdict` (which reads every string and member name) for a body Decode accepted. It takes the poison route of any non-conformant body (ADR-0037 decision 2): the handler is never called, `OnError` is told, and with a `DeadLetterSender` the body is written unchanged in the ADR-0035 wrapper (`raw` is the body text, no `raw_encoding`, `dead_letter.reason: "poison"`) to `<queue>.dlq` and completed; with no sender it is abandoned to the broker's native mechanism (`MaxDeliveryCount`, then `$DeadLetterQueue`), as every poison body is. A valid surrogate pair is still delivered. Nothing changes on the wire (`schema_version` stays `1`); no new `BabelQueue.Core` requirement (`BodyVerdict` ships in 1.14.0).
+
+### Changed
+
+- **Bodies the contract classifies as poison are now poison (behaviour change, hence a MINOR).** Besides the lone surrogate rule above, the consumer now applies the core `BodyVerdict` (the `identity_verdict` rules of ADR-0036 decision 4, locked by the conformance suite) to every body `EnvelopeCodec.Decode` accepts. A body that used to reach the handler but that the contract calls poison is now poison and takes the poison route: the handler is never called; with a `DeadLetterSender` the ADR-0035 record is written to `<queue>.dlq` and the message completed, with none it is abandoned to the broker's native mechanism (`MaxDeliveryCount`, then `$DeadLetterQueue`) like every other poison body. Concretely: a known member of the wrong JSON type (`attempts` as a string or a non-integer number, `"1"` or `1.0`; `meta.created_at` as a string such as an ISO date; `meta.queue` as a number; `dead_letter` that is not an object or `dead_letter.failed_at` that is not an integer), a number in `data` that is not a finite double (`1e400`), and a repeated known member with a wrongly typed occurrence (`"trace_id":5` before `"trace_id":"t"`). A producer that writes these members loosely will find its messages in the dead-letter path after the upgrade instead of in the handler; fix the producer. The Kafka transport already behaved this way.
+
 ## [1.3.0] - 2026-11-11
 
 ### Added

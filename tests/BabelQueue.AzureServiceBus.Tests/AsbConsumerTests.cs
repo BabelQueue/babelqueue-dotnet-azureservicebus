@@ -484,6 +484,125 @@ public sealed class AsbConsumerTests
         Assert.Equal(2, reported.Count);
     }
 
+    // ADR-0045 decision 1: a lone surrogate escape ANYWHERE in the body is poison. The first four positions are ones
+    // EnvelopeCodec.Decode reads (it throws); the rest it does not (unknown/forbidden member, urn next to a job): the core BodyVerdict catches them.
+    public static readonly string[] LoneSurrogateBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud800\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"\\ud800\":1},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\\udc00\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t\\ud800x\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"\\ud800\":1}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"x\":[{\"k\":\"\\udc00\"}]}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"x\":\"\\ud800\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"timestamp\":\"\\ud800\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"urn\":\"\\ud800\"}",
+    };
+
+    public static IEnumerable<object[]> LoneSurrogateCases() => LoneSurrogateBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(LoneSurrogateCases))]
+    public async Task LoneSurrogateBodyIsPoisonNeverReachesTheHandlerAndIsWrappedUnchangedThenCompleted(string body)
+    {
+        // ADR-0045 (QA S1/S2): System.Text.Json cannot materialise a lone surrogate escape; Decode used to throw out of PollAsync
+        // (and RunAsync), leaving the message locked and unsettled. Anywhere in the body, not only where Decode reads.
+        var receiver = ReceiverWith(WithBody(Encoding.UTF8.GetBytes(body), deliveryCount: 1));
+        var (sender, sent) = DlqSender();
+        Exception? reported = null;
+        var calls = 0;
+        var options = new AsbConsumerOptions { DeadLetterSender = sender.Object, Queue = "orders", OnError = (e, _, _) => reported = e };
+        var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { calls++; return Task.CompletedTask; } };
+
+        var count = await new AsbConsumer(receiver.Object, handlers, options).PollAsync();
+
+        Assert.Equal(1, count);
+        Assert.Equal(0, calls);
+        Assert.IsType<BabelQueueException>(reported);
+        Assert.DoesNotContain("..", reported!.Message, StringComparison.Ordinal);
+        using var doc = System.Text.Json.JsonDocument.Parse(Assert.Single(sent).Body.ToArray());
+        Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString());
+        Assert.False(doc.RootElement.TryGetProperty("raw_encoding", out _));
+        Assert.Equal("poison", doc.RootElement.GetProperty("dead_letter").GetProperty("reason").GetString());
+        VerifyOnly(receiver, completes: 1);
+    }
+
+    // Behaviour change (MINOR): the core BodyVerdict (the contract's identity_verdict rules, conformance) also rejects a known member of the
+    // wrong JSON type. These bodies decode and pass Accepts, so they used to reach the handler; the contract calls them poison.
+    public static readonly string[] ContractPoisonBodies =
+    {
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":\"1\"}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"attempts\":1.0}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"created_at\":\"2026-12-06T00:00:00Z\"}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1,\"queue\":5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":5}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1},\"dead_letter\":{\"failed_at\":1.5}}",
+        "{\"job\":\"urn:babel:orders:created\",\"data\":{\"n\":1e400},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+        "{\"job\":\"urn:babel:orders:created\",\"trace_id\":5,\"data\":{},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}",
+    };
+
+    public static IEnumerable<object[]> ContractPoisonCases() => ContractPoisonBodies.Select(b => new object[] { b });
+
+    [Theory]
+    [MemberData(nameof(ContractPoisonCases))]
+    public async Task ABodyTheContractCallsPoisonIsPoisonEvenThoughTheCodecAcceptsIt(string body)
+    {
+        Assert.True(EnvelopeCodec.Accepts(EnvelopeCodec.Decode(body)), "premise: the codec accepts it, so only the body verdict can reject it");
+        var receiver = ReceiverWith(WithBody(Encoding.UTF8.GetBytes(body), deliveryCount: 1));
+        var (sender, sent) = DlqSender();
+        Exception? reported = null;
+        var calls = 0;
+        var options = new AsbConsumerOptions { DeadLetterSender = sender.Object, Queue = "orders", OnError = (e, _, _) => reported = e };
+        var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { calls++; return Task.CompletedTask; } };
+
+        await new AsbConsumer(receiver.Object, handlers, options).PollAsync();
+
+        Assert.Equal(0, calls);
+        Assert.IsType<BabelQueueException>(reported);
+        Assert.DoesNotContain("..", reported!.Message, StringComparison.Ordinal);
+        var record = Assert.Single(sent).Body.ToString();
+        using var doc = System.Text.Json.JsonDocument.Parse(record);
+        if (body.Contains("\"dead_letter\"", StringComparison.Ordinal))
+        {
+            Assert.Equal(body, doc.RootElement.GetProperty("raw").GetString()); // // ADR-0035 section 1: a strict JSON object without a top-level dead_letter member is spliced byte for byte, any other body is wrapped
+        }
+        else
+        {
+            Assert.StartsWith(body[..^1] + ",\"dead_letter\":", record, StringComparison.Ordinal);
+        }
+
+        Assert.Equal("poison", doc.RootElement.GetProperty("dead_letter").GetProperty("reason").GetString());
+        VerifyOnly(receiver, completes: 1);
+    }
+
+    [Fact]
+    public async Task LoneSurrogateBodyWithoutADlqIsLeftToTheNativeMechanismByAbandon()
+    {
+        var receiver = ReceiverWith(WithBody(Encoding.UTF8.GetBytes(LoneSurrogateBodies[4])));
+        var calls = 0;
+        var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { calls++; return Task.CompletedTask; } };
+
+        await new AsbConsumer(receiver.Object, handlers).PollAsync();
+
+        Assert.Equal(0, calls);
+        VerifyOnly(receiver, abandons: 1);
+    }
+
+    [Fact]
+    public async Task ValidSurrogatePairBodyIsNotPoison()
+    {
+        const string body = "{\"job\":\"urn:babel:orders:created\",\"data\":{\"v\":\"\\ud83d\\ude00\"},\"trace_id\":\"t1\",\"meta\":{\"id\":\"m1\",\"schema_version\":1}}";
+        var receiver = ReceiverWith(WithBody(Encoding.UTF8.GetBytes(body)));
+        var calls = 0;
+        var handlers = new Dictionary<string, BabelHandler> { [Urn] = (_, _, _) => { calls++; return Task.CompletedTask; } };
+
+        await new AsbConsumer(receiver.Object, handlers).PollAsync();
+
+        Assert.Equal(1, calls);
+        VerifyOnly(receiver, completes: 1);
+    }
+
     [Fact]
     public async Task PoisonWithoutADlqIsLeftToTheNativeMechanismByAbandon()
     {
