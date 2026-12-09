@@ -300,9 +300,7 @@ public sealed class AsbConformanceTests
             var deadLetterOn = testCase.GetProperty("dead_letter").GetString() == "on";
             var writeFails = testCase.TryGetProperty("dlq_write", out var w) && w.GetString() == "fails";
             var expect = testCase.GetProperty("expect");
-            var outcome = !deadLetterOn && expect.TryGetProperty("outcome_no_writer", out var nw)
-                ? nw.GetString()!
-                : expect.GetProperty("outcome").GetString()!;
+            var outcome = expect.GetProperty("outcome").GetString()!;
 
             foreach (var (bodyName, bodyText) in bodies)
             {
