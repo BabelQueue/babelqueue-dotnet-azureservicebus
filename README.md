@@ -106,7 +106,7 @@ dotnet test
 ```
 
 `ServiceBusSender` / `ServiceBusReceiver` are mockable, so the unit tests use Moq +
-`ServiceBusModelFactory` — no Azure, no network. The vendored conformance suite (v1.8.0: `poison_dlq`, `version_gate_asb`) is run too.
+`ServiceBusModelFactory` — no Azure, no network. The vendored conformance suite (v1.13.0: `poison_dlq`, `version_gate_asb`) is run too.
 
 ## License
 
